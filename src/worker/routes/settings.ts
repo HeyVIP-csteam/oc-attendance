@@ -397,7 +397,6 @@ settingsRoutes.put('/bots/:code', async (c) => {
   if (!bot) throw notFound('Currency not found');
   if (v.token && !TOKEN_RE.test(v.token)) throw bad('TOKEN_FORMAT', 'Token 格式不正确（应为 123456789:AA... ）', 'Invalid token format (expected 123456789:AA...)');
   if (!/^https:\/\/[^\s/]+\.[^\s]+$/.test(v.webhookUrl)) throw bad('URL', 'Webhook URL 必须是 https:// 开头的网址', 'Webhook URL must start with https://');
-  if (await first(db, 'SELECT id FROM telegram_bots WHERE webhook_url = ? AND id <> ?', v.webhookUrl, bot.id)) throw conflict('URL_TAKEN', '这个 Webhook URL 已被其他货币使用', 'This webhook URL is already used by another currency');
   const oldToken = bot.status !== 'NOT_SET' ? await botToken(c.env, bot) : null;
   const token = v.token || oldToken;
   if (!token) throw bad('TOKEN_REQUIRED', '请输入 Bot Token', 'Please enter the bot token');
@@ -405,6 +404,10 @@ settingsRoutes.put('/bots/:code', async (c) => {
   let current: TgWebhookInfo;
   try { me = await tgCall<TgUser>(token, 'getMe'); current = await tgCall<TgWebhookInfo>(token, 'getWebhookInfo'); } catch (e) { throw tgFail(e); }
   const actor = c.get('admin').username;
+  // a URL stored for another currency is only "taken" when that currency uses a DIFFERENT bot. Currencies that share
+  // this bot share its one webhook (the Edit dialog shows that shared URL), so saving with it is normal.
+  const urlOwner = await first<{ tg_bot_id: number | null }>(db, 'SELECT tg_bot_id FROM telegram_bots WHERE webhook_url = ? AND id <> ?', v.webhookUrl, bot.id);
+  if (urlOwner && urlOwner.tg_bot_id !== me.id) throw conflict('URL_TAKEN', '这个 Webhook URL 已被使用其他 Bot 的货币使用', 'This webhook URL is already used by a currency with a different bot');
   const group = await groupOf(db, me.id, bot.id);
   const g = group[0];
   // the row's secret: the group's if the bot is already used by another currency, otherwise its own
@@ -430,12 +433,18 @@ settingsRoutes.put('/bots/:code', async (c) => {
   await db.batch([
     stmt(db, `UPDATE telegram_bots SET tg_bot_id = ?, bot_user_id = ?, username = ?, token_ciphertext = ?, token_last4 = ?, webhook_url = ?, tg_url = ?, secret_ref = ?, secret_salt = ?,
               shared_from = NULL, status = 'ACTIVE', can_read_all_group_messages = ?, pending_update_count = ?, last_error = ?, last_checked_at = ?, updated_at = ? WHERE id = ?`,
-      me.id, ownsUserId ? me.id : null, me.username ?? null, cipher, token.slice(-4), connected ? null : v.webhookUrl, tgUrl, secretRef, salt,
+      // the URL already belongs to another currency of this bot: that row keeps it (webhook_url is UNIQUE)
+      me.id, ownsUserId ? me.id : null, me.username ?? null, cipher, token.slice(-4), connected || urlOwner ? null : v.webhookUrl, tgUrl, secretRef, salt,
       me.can_read_all_group_messages ? 1 : 0, info.pending_update_count ?? 0, webhookError(info, Math.floor(now / 1000) * 1000), now, now, bot.id),
     ...(connected ? [] : [stmt(db, 'UPDATE telegram_bots SET tg_url = ?, updated_at = ? WHERE tg_bot_id = ? AND id <> ?', tgUrl, now, me.id, bot.id)]),
+    // a new token for this bot replaces the old one in every currency using it (the old one stops working once
+    // regenerated in BotFather, so a currency left with it could no longer reply or be checked)
+    ...(v.token && group.length ? [stmt(db, `UPDATE telegram_bots SET token_ciphertext = ?, token_last4 = ?, username = ?, updated_at = ?
+        WHERE tg_bot_id = ? AND id <> ? AND status <> 'NOT_SET'`, cipher, token.slice(-4), me.username ?? null, now, me.id, bot.id)] : []),
     auditStmt(db, { actor, action: 'BOT_WEBHOOK_SET', entityType: 'telegram_bot', entityId: code,
       before: { bot: bot.username, status: bot.status, url: bot.tg_url ?? bot.webhook_url },
       after: { bot: me.username, status: 'ACTIVE', url: tgUrl, token: `••••${token.slice(-4)}`, also_used_by: group.map((x) => x.currency_code),
+        ...(v.token && group.length ? { token_updated_for: group.map((x) => x.currency_code) } : {}),
         ...(current.url && !isOurWebhook(c, current.url) ? { taken_over_from: current.url } : {}) }, ip: clientIp(c), at: now }),
     bump(db, now),
   ]);

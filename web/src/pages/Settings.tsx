@@ -553,22 +553,66 @@ function RosterCodeModal({ code, onClose }: { code: RCode | null; onClose: () =>
 // ---------------------------------------------------------------- Bots (one per currency)
 interface BotView { currency: string; botUserId: number | null; username: string | null; tokenLast4: string | null; tokenSource: 'secret' | 'stored' | null; webhookUrl: string | null; defaultUrl: string; status: 'NOT_SET' | 'ACTIVE' | 'DISABLED' | 'ERROR'; canReadAllGroupMessages: boolean | null; pendingUpdateCount: number | null; lastError: string | null; lastCheckedAt: number | null; employees: number }
 
+/** Currencies using the same Telegram bot form one group (they share its single webhook). */
+interface BotGroup { botId: number; rows: BotView[]; username: string | null; tokenLast4: string | null; url: string | null; lastCheckedAt: number | null }
+
+/** The most common value (first one on a tie). */
+const mostCommon = <T,>(list: T[]): T | null => {
+  const n = new Map<T, number>();
+  for (const x of list) n.set(x, (n.get(x) ?? 0) + 1);
+  let best: T | null = null, bn = 0;
+  for (const [x, c] of n) if (c > bn) { best = x; bn = c; }
+  return best;
+};
+
+function groupBots(rows: BotView[]): { groups: BotGroup[]; unset: BotView[] } {
+  const by = new Map<number, BotView[]>();
+  const unset: BotView[] = [];
+  for (const r of rows) {
+    if (r.status === 'NOT_SET' || r.botUserId == null) unset.push(r);
+    else by.set(r.botUserId, [...(by.get(r.botUserId) ?? []), r]);
+  }
+  const groups = [...by].map(([botId, rs]) => ({
+    botId, rows: rs,
+    username: mostCommon(rs.map((r) => r.username).filter(Boolean) as string[]),
+    tokenLast4: mostCommon(rs.map((r) => r.tokenLast4).filter(Boolean) as string[]),
+    url: mostCommon(rs.map((r) => r.webhookUrl).filter(Boolean) as string[]),
+    lastCheckedAt: Math.max(0, ...rs.map((r) => r.lastCheckedAt ?? 0)) || null,
+  }));
+  return { groups, unset };
+}
+
+/** A webhook URL on this site is shown as its path only (…/webhook/pkr); the full URL is in the tooltip and copied. */
+const shortUrl = (u: string) => { try { const x = new URL(u); return x.origin === location.origin ? `…${x.pathname.replace(/^\/api\/telegram/, '')}` : u; } catch { return u; } };
+
 function Bots() {
   const { L } = useI18n();
   const { readOnly } = useData();
   const { data, error, reload } = useApi<{ rows: BotView[] }>('/bots');
   const [edit, setEdit] = useState<BotView | null>(null);
+  const [busy, setBusy] = useState<number | null>(null);
   const onErr = useErr();
   const st = (s: string) => ({ NOT_SET: [L('未设置', 'Not set'), ''], ACTIVE: [L('运行中', 'Active'), 'ok'], ERROR: [L('错误', 'Error'), 'r'], DISABLED: [L('已停用', 'Stopped'), 'w'] } as Record<string, string[]>)[s] ?? ['—', ''];
-  const act = async (b: BotView, a: 'check' | 'stop' | 'start') => {
+  const { groups, unset } = useMemo(() => groupBots(data?.rows ?? []), [data]);
+  const act = async (b: BotView, a: 'stop' | 'start') => {
     if (a === 'stop' && !confirm(L(`停用 ${b.currency}？${b.currency} 员工的打卡将不再被记录，其他货币不受影响。`, `Stop ${b.currency}? Punches of ${b.currency} employees will no longer be recorded; other currencies are not affected.`))) return;
     try {
       const r = await api<{ webhook?: string; url?: string }>(`/bots/${b.currency}/${a}`, { method: 'POST' });
-      toast(a === 'check' ? L(`${b.currency} 状态已更新`, `${b.currency} status updated`) : a === 'stop' ? L(`${b.currency} 已停用`, `${b.currency} stopped`) : L(`${b.currency} 的 Webhook 已启动`, `Webhook started for ${b.currency}`));
+      toast(a === 'stop' ? L(`${b.currency} 已停用`, `${b.currency} stopped`) : L(`${b.currency} 已启用`, `${b.currency} started`));
       if (a === 'stop' && r.webhook === 'other') alert(L(`${b.currency} 已在 oc-attendance 停用。\n\n这个 Bot 目前连接在其他系统（${r.url}），所以没有删除它的 Webhook，那个系统不受影响。`, `${b.currency} is stopped in oc-attendance.\n\nThis bot is connected to another system (${r.url}), so its webhook was left untouched.`));
     } catch (e) { onErr(e); }
     await reload();
   };
+  // one bot = one check: every currency of the group is refreshed (each keeps its own status and last error)
+  const check = async (g: BotGroup) => {
+    setBusy(g.botId);
+    const failed: string[] = [];
+    for (const b of g.rows) { try { await api(`/bots/${b.currency}/check`, { method: 'POST' }); } catch { failed.push(b.currency); } }
+    setBusy(null);
+    toast(failed.length ? L(`检查完成；${failed.join('、')} 失败（见错误）`, `Checked; ${failed.join(', ')} failed (see the error)`) : L('状态已更新', 'Status updated'));
+    await reload();
+  };
+  const copy = async (u: string) => { try { await navigator.clipboard.writeText(u); toast(L('已复制', 'Copied')); } catch { prompt('Webhook URL', u); } };
   const clean = async (b: BotView) => {
     if (!confirm(L(`清除 ${b.currency} 的 Bot 资料？\n\n会删除：Bot Token、Bot 账号、Webhook，状态回到「未设置」。\n不会删除：员工、考勤记录、消息记录。\n\n之后可以按「设置」重新绑定新的 Bot。`,
       `Clean the ${b.currency} bot?\n\nRemoves: bot token, bot account and webhook; status returns to "Not set".\nKeeps: employees, attendance and messages.\n\nYou can set up a new bot afterwards.`))) return;
@@ -587,39 +631,77 @@ function Bots() {
     } catch (e) { onErr(e); }
     await reload();
   };
+  const curTable = (g: BotGroup | null, rows: BotView[]) => (
+    <div className="tw"><table className="bott"><thead><tr><th className="c">{L('货币', 'Currency')}</th>{g && <th className="c">{L('状态', 'Status')}</th>}<th className="c">{L('员工数', 'Employees')}</th>{!readOnly && <th className="c">{L('操作', 'Action')}</th>}</tr></thead><tbody>
+      {rows.map((b) => {
+        const [sl, sc] = st(b.status);
+        // this currency holds a different token than the rest of the group: most likely an old, revoked one
+        const oldToken = g && g.rows.length > 1 && b.tokenLast4 && g.tokenLast4 && b.tokenLast4 !== g.tokenLast4;
+        return (
+          <tr key={b.currency}>
+            <td className="c"><span className="b i">{b.currency}</span></td>
+            {g && <td className="c">
+              <span className={`b ${sc}`}>{sl}</span>
+              {oldToken && <div className="botwarn">{L(`Token ••••${b.tokenLast4} 与其他货币不同，可能已失效 — 请按「编辑」输入最新 Token`, `Token ••••${b.tokenLast4} differs from the other currencies and may be revoked — use Edit to enter the current token`)}</div>}
+              {b.lastError && <div className="boterr">{b.lastError}</div>}
+            </td>}
+            <td className="c n">{b.employees}</td>
+            {!readOnly && <td className="c"><div className="botacts">
+              <button className={`btn sm ${g ? '' : 'p'}`} onClick={() => setEdit(b)}>{g ? L('编辑', 'Edit') : L('设置', 'Set up')}</button>
+              {b.status === 'ACTIVE' || b.status === 'ERROR' ? <button className="btn sm" onClick={() => act(b, 'stop')}>{L('停用', 'Stop')}</button>
+                : b.status === 'DISABLED' ? <button className="btn sm p" onClick={() => act(b, 'start')}>{L('启用', 'Start')}</button> : null}
+              {g && <button className="btn sm d" onClick={() => clean(b)}>{L('清除', 'Clean')}</button>}
+            </div></td>}
+          </tr>
+        );
+      })}
+    </tbody></table></div>
+  );
   return (
     <div className="card"><h3>{L('Bot 设置', 'Bot Setting')}</h3>
       <ErrBox error={error} />
-      {data && (data.rows.length ? (
-        <div className="tw"><table><thead><tr><th className="c">{L('货币', 'Currency')}</th><th>Bot</th><th>Webhook URL</th><th className="c">{L('状态', 'Status')}</th><th className="c">{L('员工数', 'Employees')}</th><th>{L('最后检查', 'Last checked')}</th><th className="c">{L('操作', 'Action')}</th></tr></thead><tbody>
-          {data.rows.map((b) => {
-            const [sl, sc] = st(b.status);
-            const configured = b.status !== 'NOT_SET';
-            return (
-              <tr key={b.currency}>
-                <td className="c"><span className="b i">{b.currency}</span></td>
-                <td>{configured ? <><b>@{b.username}</b><div className="mut" style={{ fontSize: 11.5 }}>Token {b.tokenLast4 ? `••••${b.tokenLast4}` : L('•••• 已隐藏', '•••• hidden')}{b.tokenSource === 'secret' ? ' · Cloudflare secret' : ''}</div></> : <Mut />}</td>
-                <td style={{ fontSize: 12, maxWidth: 300, overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{configured ? b.webhookUrl : <span className="mut">{b.defaultUrl}</span>}{b.lastError && <div style={{ color: 'var(--bad)', fontSize: 11.5 }}>{b.lastError}</div>}</td>
-                <td className="c"><span className={`b ${sc}`}>{sl}</span></td>
-                <td className="c">{b.employees}</td>
-                <td className="nw">{b.lastCheckedAt ? fmtDT(b.lastCheckedAt) : <Mut />}</td>
-                <td className="nw">{!readOnly && <>
-                  <button className={`btn sm ${configured ? '' : 'p'}`} onClick={() => setEdit(b)}>{configured ? L('编辑', 'Edit') : L('设置', 'Set up')}</button>{' '}
-                  {configured && <button className="btn sm" onClick={() => act(b, 'check')}>{L('检查', 'Check')}</button>}{' '}
-                  {b.status === 'ACTIVE' || b.status === 'ERROR' ? <button className="btn sm d" onClick={() => act(b, 'stop')}>{L('停用', 'Stop')}</button> : b.status === 'DISABLED' ? <button className="btn sm" onClick={() => act(b, 'start')}>{L('启用', 'Start')}</button> : null}{' '}
-                  {configured && <button className="btn sm d" onClick={() => clean(b)}>{L('清除', 'Clean')}</button>}
-                </>}</td>
-              </tr>
-            );
-          })}
-        </tbody></table></div>
-      ) : <div className="empty">{L('请先在「货币」新增货币', 'Add a currency first')}</div>)}
-      {edit && <BotModal b={edit} onClose={() => { setEdit(null); void reload(); }} />}
+      {data && !data.rows.length && <div className="empty">{L('请先在「货币」新增货币', 'Add a currency first')}</div>}
+      {groups.map((g) => {
+        const read = g.rows.map((r) => r.canReadAllGroupMessages);
+        const pending = Math.max(0, ...g.rows.map((r) => r.pendingUpdateCount ?? 0));
+        const secret = g.rows.some((r) => r.tokenSource === 'secret');
+        return (
+          <div className="botg" key={g.botId}>
+            <div className="botg-h">
+              <div className="botg-id">
+                <b>@{g.username}</b>
+                <div className="mut">{g.tokenLast4 ? `Token ••••${g.tokenLast4}` : L('Token 已隐藏', 'Token hidden')}{secret ? ' · Cloudflare secret' : ''} · ID {g.botId}</div>
+              </div>
+              <div className="botg-meta">
+                {g.url && <div className="boturl"><span className="mut">Webhook</span> <code title={g.url}>{shortUrl(g.url)}</code> <button className="btn sm" onClick={() => copy(g.url!)}>{L('复制', 'Copy')}</button></div>}
+                <div className="botg-tags">
+                  {g.rows.length > 1 && <span className="b v">{L(`${g.rows.length} 个货币共用`, `Shared by ${g.rows.length} currencies`)}</span>}
+                  {read.includes(false) ? <span className="b r" title={L('@BotFather → /setprivacy → Disable，再把 Bot 移出群组并重新加入', '@BotFather → /setprivacy → Disable, then remove the bot from the group and add it again')}>{L('Privacy Mode 开启 · 读不到群消息', 'Privacy Mode on · cannot read group messages')}</span>
+                    : read.includes(true) ? <span className="b ok">{L('可读取群消息', 'Reads group messages')}</span> : null}
+                  {pending > 0 && <span className="b w">{L(`待处理更新 ${pending}`, `${pending} pending updates`)}</span>}
+                </div>
+              </div>
+              <div className="botg-chk">
+                {!readOnly && <button className="btn sm" disabled={busy === g.botId} onClick={() => check(g)}>{busy === g.botId ? L('检查中…', 'Checking…') : L('检查', 'Check')}</button>}
+                <div className="mut">{g.lastCheckedAt ? L(`最后检查 ${fmtDT(g.lastCheckedAt)}`, `Last checked ${fmtDT(g.lastCheckedAt)}`) : L('尚未检查', 'Not checked yet')}</div>
+              </div>
+            </div>
+            {curTable(g, g.rows)}
+          </div>
+        );
+      })}
+      {unset.length > 0 && (
+        <div className="botg">
+          <div className="botg-h"><div className="botg-id"><b>{L('未设置 Bot', 'No bot set up')}</b><div className="mut">{L('按「设置」输入 Bot Token；可以使用上面已有的 Bot', 'Use "Set up" to enter a bot token; a bot above can be used again')}</div></div></div>
+          {curTable(null, unset)}
+        </div>
+      )}
+      {edit && <BotModal b={edit} shared={(groups.find((g) => g.rows.includes(edit))?.rows ?? []).filter((r) => r !== edit).map((r) => r.currency)} onClose={() => { setEdit(null); void reload(); }} />}
     </div>
   );
 }
 
-function BotModal({ b, onClose }: { b: BotView; onClose: () => void }) {
+function BotModal({ b, shared = [], onClose }: { b: BotView; shared?: string[]; onClose: () => void }) {
   const { L } = useI18n();
   const [token, setToken] = useState('');
   const [show, setShow] = useState(false);
@@ -657,6 +739,7 @@ function BotModal({ b, onClose }: { b: BotView; onClose: () => void }) {
   return (
     <Modal onClose={onClose}>
       <h3 style={{ marginTop: 0 }}>{L('Bot 设置', 'Bot Setting')} · <span className="b i">{b.currency}</span></h3>
+      {shared.length > 0 && <div className="botnote">{L(`这个 Bot 也被 ${shared.join('、')} 使用，它们共用同一个 Webhook。输入新 Token 会同时更新 ${shared.join('、')}。`, `This bot is also used by ${shared.join(', ')}; they share one webhook. A new token is saved for ${shared.join(', ')} too.`)}</div>}
       <div className="fg">
         <div style={{ gridColumn: '1/-1' }}><label>Bot Token</label><div style={{ display: 'flex', gap: 6 }}>
           <input type={show ? 'text' : 'password'} autoComplete="off" spellCheck={false} style={{ flex: 1, minWidth: 0, fontFamily: 'ui-monospace,Menlo,Consolas,monospace' }} value={token} onChange={(e) => setToken(e.target.value)}

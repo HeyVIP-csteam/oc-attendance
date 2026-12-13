@@ -699,6 +699,33 @@ describe('one bot for several currencies', () => {
     expect(h.webhooks.has('700000001')).toBe(false);
     expect(h.webhooks.get('700000008')).toContain('/webhook/lkr'); // LKR's new bot unaffected
   });
+
+  it('a currency can be saved again with the shared webhook URL the Edit dialog shows', async () => {
+    const { h } = await fixture();
+    await save(h, 'MYR');
+    const shown = (await h.req('GET', '/api/bots')).json.rows.find((x: any) => x.currency === 'MYR').webhookUrl;
+    expect(shown).toContain('/webhook/lkr'); // the group's URL, stored for LKR
+    const r = await h.req('PUT', '/api/bots/MYR', { token: '', webhookUrl: shown });
+    expect(r.status).toBe(200);
+    // a currency with a DIFFERENT bot still cannot take that URL
+    const other = await h.req('PUT', '/api/bots/USD', { token: `700000008:AAH${'q'.repeat(32)}`, webhookUrl: shown });
+    expect(other.json.error).toBe('URL_TAKEN');
+  });
+
+  it('a new token (regenerated in BotFather) is saved for every currency using the bot', async () => {
+    const { h } = await fixture();
+    await save(h, 'MYR');
+    await save(h, 'USD');
+    const NEW = `700000001:AAH${'n'.repeat(28)}NEW4`;
+    expect((await save(h, 'MYR', NEW)).status).toBe(200);
+    const last4 = (await h.req('GET', '/api/bots')).json.rows.map((x: any) => [x.currency, x.tokenLast4]);
+    expect(last4).toEqual([['LKR', 'NEW4'], ['MYR', 'NEW4'], ['USD', 'NEW4']]);
+    // a cleaned currency is not part of the group any more and keeps nothing
+    await h.req('POST', '/api/bots/USD/clean');
+    expect((await save(h, 'LKR', `700000001:AAH${'m'.repeat(28)}MMM5`)).status).toBe(200);
+    expect(h.db.get<{ token_last4: string | null }>("SELECT token_last4 FROM telegram_bots WHERE currency_code = 'USD'")!.token_last4).toBeNull();
+    expect(h.db.get<{ token_last4: string }>("SELECT token_last4 FROM telegram_bots WHERE currency_code = 'MYR'")!.token_last4).toBe('MMM5');
+  });
 });
 
 describe('roster hides deactivated employees', () => {

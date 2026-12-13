@@ -572,3 +572,21 @@ select.need{border-color:#f59e0b;background:#fffbeb}
 @media (max-width:720px){.rp-sum{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .rp-t tr.rp-none td{background:var(--greyb);color:var(--mut);padding-top:7px;padding-bottom:7px}
 .rp-off{color:var(--grey);font-weight:600}
+/* Settings → Bot Setting: one block per Telegram bot, the currencies using it below */
+.botg{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.botg:last-child{margin-bottom:0}
+.botg-h{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px 20px;margin-bottom:10px}
+.botg-id{min-width:170px}
+.botg-id b{font-size:14px}
+.botg-id .mut,.botg-chk .mut{font-size:11.5px;margin-top:2px}
+.botg-meta{flex:1;min-width:220px;display:flex;flex-direction:column;gap:6px}
+.boturl{display:flex;align-items:center;gap:6px;font-size:12px;min-width:0}
+.boturl code{font-family:ui-monospace,Menlo,Consolas,monospace;background:var(--greyb);padding:2px 6px;border-radius:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.botg-tags{display:flex;flex-wrap:wrap;gap:6px}
+.botg-chk{text-align:right;margin-left:auto}
+table.bott td{white-space:normal}
+.botacts{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.botwarn{color:var(--warn);font-size:11.5px;margin-top:4px;max-width:320px;margin-inline:auto;line-height:1.35}
+.boterr{color:var(--bad);font-size:11.5px;margin-top:4px;max-width:320px;margin-inline:auto;overflow-wrap:anywhere;line-height:1.35}
+.botnote{background:var(--infob);color:var(--info);border-radius:8px;padding:8px 10px;font-size:12.5px;margin-bottom:12px;line-height:1.45}
+@media (max-width:640px){.botg-chk{text-align:left;margin-left:0}}
