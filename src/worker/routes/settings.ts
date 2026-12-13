@@ -271,9 +271,15 @@ settingsRoutes.post('/currencies', async (c) => {
   const v = await body(c, z.object({ code: z.string().trim().toUpperCase().regex(/^[A-Z0-9]{2,10}$/), name: z.string().trim().max(60).optional().default('') }));
   const db = c.env.DB;
   const now = Date.now();
+  if (v.code === GLOBAL_CODE) throw bad('RESERVED', `${GLOBAL_CODE} 是系统保留代码`, `${GLOBAL_CODE} is reserved`);
   if (await first(db, 'SELECT code FROM currencies WHERE code = ?', v.code)) throw conflict('EXISTS', `${v.code} 已存在`, `${v.code} already exists`);
   await db.batch([
     stmt(db, 'INSERT INTO currencies (code, name, created_at, created_by) VALUES (?,?,?,?)', v.code, v.name || v.code, now, c.get('admin').username),
+    // the whole system uses one bot: a new currency uses it straight away (its row is created by trg_currency_bot)
+    stmt(db, `UPDATE telegram_bots SET (tg_bot_id, username, token_ciphertext, token_last4, tg_url, secret_ref, secret_salt, can_read_all_group_messages, status) =
+        (SELECT s.tg_bot_id, s.username, s.token_ciphertext, s.token_last4, COALESCE(s.tg_url, s.webhook_url), COALESCE(s.secret_ref, s.id), s.secret_salt, s.can_read_all_group_messages, 'ACTIVE'
+         FROM telegram_bots s WHERE s.status <> 'NOT_SET' AND s.tg_bot_id IS NOT NULL ORDER BY s.id LIMIT 1), updated_at = ?
+      WHERE currency_code = ? AND EXISTS (SELECT 1 FROM telegram_bots s WHERE s.status <> 'NOT_SET' AND s.tg_bot_id IS NOT NULL)`, now, v.code),
     auditStmt(db, { actor: c.get('admin').username, action: 'CURRENCY_ADDED', entityType: 'currency', entityId: v.code, after: { code: v.code, name: v.name || v.code }, ip: clientIp(c), at: now }),
     bump(db, now),
   ]);
@@ -311,6 +317,9 @@ settingsRoutes.delete('/currencies/:code', async (c) => {
 // cleaned or switched to another bot on its own. oc-attendance never reconnects a bot by itself: Telegram is only told
 // to register a webhook when an admin saves, starts or rotates; it is disconnected only when no currency uses the bot
 // any more — and only if the webhook points at oc-attendance (never another system's).
+/** The system's one bot: one webhook URL for every currency (not tied to a currency that could be deleted). */
+export const GLOBAL_CODE = 'ALL';
+const globalUrl = (c: { req: { url: string } }) => `${new URL(c.req.url).origin}/api/telegram/webhook/${GLOBAL_CODE.toLowerCase()}`;
 const defaultUrl = (c: { req: { url: string } }, code: string) => `${new URL(c.req.url).origin}/api/telegram/webhook/${code.toLowerCase()}`;
 const newSalt = () => [...randomBytes(16)].map((x) => x.toString(16).padStart(2, '0')).join('');
 
@@ -496,13 +505,14 @@ async function botAction(c: Context<AppBindings>, action: 'check' | 'stop' | 'st
     }
     const cur = await tgCall<TgWebhookInfo>(token, 'getWebhookInfo');
     if (cur.url && !isOurWebhook(c, cur.url)) throw inUse(cur.url);
-    const url = bot.webhook_url ?? defaultUrl(c, code);
+    // the system's one bot uses one webhook (/webhook/all, kept in tg_url); older per-currency setups keep theirs
+    const url = bot.tg_url ?? bot.webhook_url ?? defaultUrl(c, code);
     if (action === 'start') {
       // connect only if the bot is not connected to oc-attendance already (admin action — never automatic)
       let info = cur;
       if (!cur.url) info = await registerWebhook(c.env, bot, token, url);
       await db.batch([
-        stmt(db, "UPDATE telegram_bots SET status = 'ACTIVE', webhook_url = COALESCE(webhook_url, CASE WHEN ? THEN ? END), last_error = NULL, last_checked_at = ?, updated_at = ? WHERE id = ?", cur.url ? 0 : 1, url, now, now, bot.id),
+        stmt(db, "UPDATE telegram_bots SET status = 'ACTIVE', webhook_url = COALESCE(webhook_url, CASE WHEN ? AND NOT EXISTS (SELECT 1 FROM telegram_bots x WHERE x.webhook_url = ?) THEN ? END), last_error = NULL, last_checked_at = ?, updated_at = ? WHERE id = ?", cur.url ? 0 : 1, url, url, now, now, bot.id),
         ...(!cur.url ? [stmt(db, 'UPDATE telegram_bots SET tg_url = ? WHERE tg_bot_id = ?', url, bot.tg_bot_id)] : []),
         auditStmt(db, { actor, action: 'BOT_STARTED', entityType: 'telegram_bot', entityId: code, before: { status: bot.status }, after: { status: 'ACTIVE', connected: !cur.url, url: info.url }, ip: clientIp(c), at: now }),
         bump(db, now),
@@ -515,8 +525,8 @@ async function botAction(c: Context<AppBindings>, action: 'check' | 'stop' | 'st
     const info = await registerWebhook(c.env, row, token, url);
     await db.batch([
       stmt(db, 'UPDATE telegram_bots SET secret_ref = ?, secret_salt = ?, tg_url = ?, updated_at = ? WHERE tg_bot_id = ? AND id <> ?', bot.id, salt, url, now, bot.tg_bot_id, bot.id),
-      stmt(db, "UPDATE telegram_bots SET secret_ref = NULL, secret_salt = ?, webhook_url = COALESCE(webhook_url, ?), tg_url = ?, pending_update_count = ?, last_error = ?, last_checked_at = ?, updated_at = ? WHERE id = ?",
-        salt, url, url, info.pending_update_count ?? 0, webhookError(info, Math.floor(now / 1000) * 1000), now, now, bot.id),
+      stmt(db, "UPDATE telegram_bots SET secret_ref = NULL, secret_salt = ?, webhook_url = COALESCE(webhook_url, CASE WHEN NOT EXISTS (SELECT 1 FROM telegram_bots x WHERE x.webhook_url = ?) THEN ? END), tg_url = ?, pending_update_count = ?, last_error = ?, last_checked_at = ?, updated_at = ? WHERE id = ?",
+        salt, url, url, url, info.pending_update_count ?? 0, webhookError(info, Math.floor(now / 1000) * 1000), now, now, bot.id),
       auditStmt(db, { actor, action: 'BOT_SECRET_ROTATED', entityType: 'telegram_bot', entityId: code, before: { status: bot.status }, after: { url }, ip: clientIp(c), at: now }),
       bump(db, now),
     ]);
@@ -530,6 +540,131 @@ async function botAction(c: Context<AppBindings>, action: 'check' | 'stop' | 'st
     throw e;
   }
 }
+
+// ---------------------------------------------------------------- the system's one bot (Settings → Bot Setting)
+// Every currency uses the same Telegram bot: it is set up once here, with one webhook (/api/telegram/webhook/all) and
+// one secret, and saved into every currency's row (each currency can still be stopped on its own). Saving a token
+// replaces whatever bots the currencies used before; a previous bot is disconnected only if its webhook pointed at
+// oc-attendance (never another system's).
+
+settingsRoutes.put('/bot', async (c) => {
+  requireAdminRole(c);
+  requireOwner(c);
+  const v = await body(c, z.object({ token: z.string().trim().max(200).optional().default(''), force: z.boolean().optional().default(false) }));
+  const db = c.env.DB;
+  const now = Date.now();
+  const rows = await all<BotRow>(db, 'SELECT * FROM telegram_bots ORDER BY id');
+  if (!rows.length) throw bad('NO_CURRENCY', '请先在「货币」新增货币', 'Add a currency first');
+  const configured = rows.filter((r) => r.status !== 'NOT_SET' && r.tg_bot_id != null);
+  const before = [...new Set(configured.map((r) => r.tg_bot_id!))];
+  if (v.token && !TOKEN_RE.test(v.token)) throw bad('TOKEN_FORMAT', 'Token 格式不正确（应为 123456789:AA... ）', 'Invalid token format (expected 123456789:AA...)');
+  // an empty token keeps the current bot — only when there is exactly one
+  const token = v.token || (before.length === 1 ? await botToken(c.env, configured[0]) : null);
+  if (!token) throw bad('TOKEN_REQUIRED', '请输入 Bot Token', 'Please enter the bot token');
+  let me: TgUser;
+  let current: TgWebhookInfo;
+  try { me = await tgCall<TgUser>(token, 'getMe'); current = await tgCall<TgWebhookInfo>(token, 'getWebhookInfo'); } catch (e) { throw tgFail(e); }
+  if (current.url && !isOurWebhook(c, current.url) && !v.force) throw inUse(current.url);
+  // the tokens of the bots used until now (to disconnect them afterwards), read before they are overwritten
+  const oldBots: { id: number; token: string | null; username: string | null }[] = [];
+  for (const id of before.filter((x) => x !== me.id)) {
+    const r = configured.find((x) => x.tg_bot_id === id)!;
+    oldBots.push({ id, token: await botToken(c.env, r).catch(() => null), username: r.username });
+  }
+  const url = globalUrl(c);
+  const ref = rows[0].id;
+  const salt = newSalt();
+  let info: TgWebhookInfo;
+  try { info = await registerWebhook(c.env, { id: ref, secret_ref: null, secret_salt: salt }, token, url); } catch (e) { throw tgFail(e); }
+  const cipher = await encryptString(c.env.ENCRYPTION_KEY, token);
+  const actor = c.get('admin').username;
+  await db.batch([
+    stmt(db, 'UPDATE telegram_bots SET bot_user_id = NULL, webhook_url = NULL'), // both are UNIQUE: cleared first
+    stmt(db, `UPDATE telegram_bots SET tg_bot_id = ?, bot_user_id = CASE WHEN id = ? THEN ? END, username = ?, token_ciphertext = ?, token_last4 = ?, tg_url = ?,
+        secret_ref = ?, secret_salt = ?, shared_from = NULL, status = 'ACTIVE', can_read_all_group_messages = ?, pending_update_count = ?, last_error = ?, last_checked_at = ?, updated_at = ?`,
+      me.id, ref, me.id, me.username ?? null, cipher, token.slice(-4), url, ref, salt, me.can_read_all_group_messages ? 1 : 0, info.pending_update_count ?? 0,
+      webhookError(info, Math.floor(now / 1000) * 1000), now, now),
+    auditStmt(db, { actor, action: 'BOT_WEBHOOK_SET', entityType: 'telegram_bot', entityId: 'ALL',
+      before: { bots: [...new Set(configured.map((r) => r.username))], statuses: Object.fromEntries(rows.map((r) => [r.currency_code, r.status])) },
+      after: { bot: me.username, url, token: `••••${token.slice(-4)}`, currencies: rows.map((r) => r.currency_code), status: 'ACTIVE',
+        ...(current.url && !isOurWebhook(c, current.url) ? { taken_over_from: current.url } : {}) }, ip: clientIp(c), at: now }),
+    bump(db, now),
+  ]);
+  // the bots used before: disconnected only if their webhook points at oc-attendance
+  const released: { bot: string | null; webhook: WebhookRelease | 'unreachable' }[] = [];
+  for (const o of oldBots) {
+    if (!o.token) { released.push({ bot: o.username, webhook: 'unreachable' }); continue; }
+    try { released.push({ bot: o.username, webhook: (await releaseWebhook(c, o.token)).result }); } catch { released.push({ bot: o.username, webhook: 'unreachable' }); }
+  }
+  return c.json({ ok: true, canReadAllGroupMessages: !!me.can_read_all_group_messages, released });
+});
+
+/** Checks the bot with Telegram and refreshes every currency's row (with several bots left from before: each of them). */
+settingsRoutes.post('/bot/check', async (c) => {
+  requireSetting(c, 'bot', 'v');
+  const db = c.env.DB;
+  const now = Date.now();
+  const rows = (await all<BotRow>(db, 'SELECT * FROM telegram_bots ORDER BY id')).filter((r) => r.status !== 'NOT_SET' && r.tg_bot_id != null);
+  if (!rows.length) throw notFound('Bot not configured');
+  const results: { bot: string | null; ok: boolean; error?: string }[] = [];
+  for (const id of [...new Set(rows.map((r) => r.tg_bot_id!))]) {
+    const group = rows.filter((r) => r.tg_bot_id === id);
+    const statements: D1PreparedStatement[] = [];
+    try {
+      const token = await botToken(c.env, group[0]);
+      if (!token) throw new Error('Bot token not available');
+      const me = await tgCall<TgUser>(token, 'getMe');
+      const info = await tgCall<TgWebhookInfo>(token, 'getWebhookInfo');
+      const errAt = info.last_error_date ? info.last_error_date * 1000 : null;
+      const recovered = !!info.last_error_message && errAt != null && !info.pending_update_count && (errAt < now - 10 * 60_000 ||
+        !!(await first(db, 'SELECT id FROM telegram_messages WHERE bot_id IN (' + group.map(() => '?').join(',') + ') AND received_at > ? LIMIT 1', ...group.map((r) => r.id), errAt)));
+      const urlOk = isOurWebhook(c, info.url);
+      const lastErr = !urlOk ? (info.url ? `Webhook is connected to another system: "${info.url}"` : 'Webhook is not connected') : recovered ? null : webhookError(info, null);
+      for (const r of group) {
+        statements.push(stmt(db, 'UPDATE telegram_bots SET username = ?, can_read_all_group_messages = ?, pending_update_count = ?, last_error = ?, last_checked_at = ?, status = ?, tg_url = COALESCE(?, tg_url), updated_at = ? WHERE id = ?',
+          me.username ?? r.username, me.can_read_all_group_messages ? 1 : 0, info.pending_update_count, r.status === 'DISABLED' && !lastErr ? null : lastErr, now,
+          r.status === 'ACTIVE' && !urlOk ? 'ERROR' : r.status === 'ERROR' && urlOk && !lastErr ? 'ACTIVE' : r.status, urlOk ? info.url : null, now, r.id));
+      }
+      results.push({ bot: me.username ?? null, ok: !lastErr, ...(lastErr ? { error: lastErr } : {}) });
+    } catch (e) {
+      const msg = (e as Error).message.slice(0, 300);
+      for (const r of group) statements.push(stmt(db, 'UPDATE telegram_bots SET last_error = ?, last_checked_at = ?, updated_at = ? WHERE id = ?', msg, now, now, r.id));
+      results.push({ bot: group[0].username, ok: false, error: msg });
+    }
+    await db.batch([...statements, bump(db, now)]);
+  }
+  return c.json({ ok: results.every((r) => r.ok), results });
+});
+
+/** Removes the bot from every currency (status "Not set"). Attendance records, raw messages and employees are not touched. */
+settingsRoutes.post('/bot/remove', async (c) => {
+  requireAdminRole(c);
+  requireOwner(c);
+  const { force } = await body(c, z.object({ force: z.boolean().optional().default(false) })).catch(() => ({ force: false }));
+  const db = c.env.DB;
+  const now = Date.now();
+  const rows = await all<BotRow>(db, 'SELECT * FROM telegram_bots ORDER BY id');
+  const configured = rows.filter((r) => r.status !== 'NOT_SET');
+  const webhooks: { bot: string | null; webhook: WebhookRelease | 'unreachable'; url?: string }[] = [];
+  for (const id of [...new Set(configured.map((r) => r.tg_bot_id ?? -r.id))]) {
+    const r = configured.find((x) => (x.tg_bot_id ?? -x.id) === id)!;
+    const token = await botToken(c.env, r).catch(() => null);
+    if (!token) { webhooks.push({ bot: r.username, webhook: 'none' }); continue; }
+    try { const x = await releaseWebhook(c, token); webhooks.push({ bot: r.username, webhook: x.result, ...(x.result === 'other' ? { url: x.url } : {}) }); }
+    catch (e) {
+      if (!force) throw new ApiError(502, 'TELEGRAM_UNREACHABLE', { zh: `无法连接 Telegram 确认 Webhook（${(e as Error).message}），资料没有清除，请稍后再试。`, en: `Could not reach Telegram to check the webhook (${(e as Error).message}); nothing was removed, please retry.` });
+      webhooks.push({ bot: r.username, webhook: 'unreachable' });
+    }
+  }
+  await db.batch([
+    ...rows.map((r) => wipeStmt(db, r.id, now)),
+    auditStmt(db, { actor: c.get('admin').username, action: 'BOT_CLEARED', entityType: 'telegram_bot', entityId: 'ALL',
+      before: { bots: [...new Set(configured.map((r) => r.username))], token: configured[0]?.token_last4 ? `••••${configured[0].token_last4}` : null },
+      after: { status: 'NOT_SET', webhooks }, ip: clientIp(c), at: now }),
+    bump(db, now),
+  ]);
+  return c.json({ ok: true, webhooks, secretTokens: rows.filter((r) => hasSecretToken(c.env, r.currency_code)).map((r) => r.currency_code) });
+});
 
 settingsRoutes.post('/bots/:code/check', (c) => botAction(c, 'check'));
 settingsRoutes.post('/bots/:code/stop', (c) => botAction(c, 'stop'));

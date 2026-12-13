@@ -728,6 +728,71 @@ describe('one bot for several currencies', () => {
   });
 });
 
+describe('the system uses one bot for every currency', () => {
+  const NEW = `700000008:AAH${'q'.repeat(32)}`;
+  const rows = (h: Harness) => h.db.rows<Record<string, any>>('SELECT currency_code, status, tg_bot_id, tg_url, token_last4 FROM telegram_bots ORDER BY currency_code');
+
+  it('one save sets the bot for every currency, with one webhook /webhook/all; the previous bot is disconnected', async () => {
+    const { h } = await fixture(); // LKR runs on bot 700000001 (older per-currency setup)
+    const r = await h.req('PUT', '/api/bot', { token: NEW });
+    expect(r.status).toBe(200);
+    expect(r.json.released).toEqual([{ bot: 'att_700000001_bot', webhook: 'removed' }]);
+    expect(h.webhooks.has('700000001')).toBe(false);
+    expect(h.webhooks.get('700000008')).toBe('https://att.example.com/api/telegram/webhook/all');
+    for (const x of rows(h)) expect(x).toMatchObject({ status: 'ACTIVE', tg_bot_id: 700000008, tg_url: 'https://att.example.com/api/telegram/webhook/all', token_last4: NEW.slice(-4) });
+    // every currency's employees punch through the one webhook
+    const m = await h.employee('M101', 'Myr One', 1201, 'MYR');
+    await h.roster(m, D, 'A');
+    const secret = await h.secretFor('USD'); // the same secret in every row
+    expect(secret).toBe(await h.secretFor('LKR'));
+    expect((await h.send({ text: 'IN', ts: lk(D, '07:00'), thread: 1201, code: 'ALL', secret })).json.status).toBe('PROCESSED');
+    expect((await h.send({ text: 'IN', ts: lk(D, '07:01'), thread: 1201, code: 'ALL', secret: 'wrong' })).status).toBe(401);
+    // check refreshes every currency
+    expect((await h.req('POST', '/api/bot/check')).json.ok).toBe(true);
+  });
+
+  it('a currency added later uses the bot straight away; each currency can still be stopped', async () => {
+    const { h } = await fixture();
+    await h.req('PUT', '/api/bot', { token: NEW });
+    expect((await h.req('POST', '/api/currencies', { code: 'PKR', name: 'Pakistani Rupee' })).status).toBe(200);
+    expect(rows(h).find((x) => x.currency_code === 'PKR')).toMatchObject({ status: 'ACTIVE', tg_bot_id: 700000008 });
+    expect((await h.req('POST', '/api/currencies', { code: 'ALL' })).json.error).toBe('RESERVED');
+    const p = await h.employee('P101', 'Pkr One', 1202, 'PKR');
+    await h.roster(p, D, 'A');
+    const secret = await h.secretFor('LKR');
+    expect((await h.req('POST', '/api/bots/PKR/stop')).json.webhook).toBe('kept');
+    expect((await h.send({ text: 'IN', ts: lk(D, '07:00'), thread: 1202, code: 'ALL', secret })).json.status).toBe('IGNORED_CURRENCY_STOPPED');
+    expect((await h.req('POST', '/api/bots/PKR/start')).status).toBe(200);
+    expect((await h.send({ text: 'IN', ts: lk(D, '07:01'), thread: 1202, code: 'ALL', secret })).json.status).toBe('PROCESSED');
+  });
+
+  it('saving again with an empty token keeps the bot; remove clears every currency', async () => {
+    const { h } = await fixture();
+    await h.req('PUT', '/api/bot', { token: NEW });
+    expect((await h.req('PUT', '/api/bot', { token: '' })).status).toBe(200);
+    expect(new Set(rows(h).map((x) => x.tg_bot_id))).toEqual(new Set([700000008]));
+    expect((await h.req('POST', '/api/bot/remove', {})).json.webhooks).toEqual([{ bot: 'att_700000008_bot', webhook: 'removed' }]);
+    for (const x of rows(h)) expect(x).toMatchObject({ status: 'NOT_SET', tg_bot_id: null });
+    expect((await h.req('PUT', '/api/bot', { token: '' })).json.error).toBe('TOKEN_REQUIRED');
+  });
+
+  it('with two different bots left over, an empty token is refused (the admin picks which bot to keep)', async () => {
+    const { h } = await fixture();
+    await h.req('PUT', '/api/bots/MYR', { token: NEW, webhookUrl: 'https://att.example.com/api/telegram/webhook/myr' });
+    expect((await h.req('PUT', '/api/bot', { token: '' })).json.error).toBe('TOKEN_REQUIRED');
+    expect((await h.req('PUT', '/api/bot', { token: `700000001:AAH${'x'.repeat(32)}` })).json.released).toEqual([{ bot: 'att_700000008_bot', webhook: 'removed' }]);
+    expect(new Set(rows(h).map((x) => x.tg_bot_id))).toEqual(new Set([700000001]));
+  });
+
+  it('only the owner can set up or remove the bot', async () => {
+    const { h } = await fixture();
+    await h.createAdmin('helper', 'helper-password-1', 'admin', ['LKR']);
+    await h.login('helper', 'helper-password-1');
+    expect((await h.req('PUT', '/api/bot', { token: NEW })).status).toBe(403);
+    expect((await h.req('POST', '/api/bot/remove', {})).status).toBe(403);
+  });
+});
+
 describe('roster hides deactivated employees', () => {
   it('a deactivated employee disappears from the roster and its export, but keeps attendance history', async () => {
     const { h, e1, e2 } = await fixture();

@@ -21,8 +21,10 @@ webhookRoutes.post('/webhook/:code', async (c) => {
   const code = c.req.param('code').toUpperCase();
   if (!/^[A-Z0-9]{2,10}$/.test(code)) return c.json({ ok: false }, 404);
   const db = c.env.DB;
-  const pathBot = await loadBot(db, code);
-  if (!pathBot) return c.json({ ok: false }, 404);
+  // /webhook/all = the system's one bot (every currency); /webhook/<currency> = older per-currency setups
+  const global = code === 'ALL';
+  const pathBot = global ? null : await loadBot(db, code);
+  if (!pathBot && !global) return c.json({ ok: false }, 404);
   const got = c.req.header('x-telegram-bot-api-secret-token') ?? '';
   // The update belongs to the bot whose webhook secret it carries. Several currencies may use one bot (they share the
   // secret), so the URL it arrives on does not matter. A NOT_SET row whose secret matches is accepted too: right
@@ -30,8 +32,10 @@ webhookRoutes.post('/webhook/:code', async (c) => {
   let matches: BotRow[] = [];
   try {
     const secretOf = (b: BotRow) => webhookSecret(c.env.ENCRYPTION_KEY, b.secret_ref ?? b.id, b.secret_salt);
-    if (safeEqual(got, await secretOf(pathBot))) matches.push(pathBot);
-    const others = await db.prepare("SELECT * FROM telegram_bots WHERE id <> ? AND (status <> 'NOT_SET' OR secret_ref = ? OR id = ?)").bind(pathBot.id, pathBot.secret_ref ?? pathBot.id, pathBot.secret_ref ?? -1).all<BotRow>();
+    if (pathBot && safeEqual(got, await secretOf(pathBot))) matches.push(pathBot);
+    const others = pathBot
+      ? await db.prepare("SELECT * FROM telegram_bots WHERE id <> ? AND (status <> 'NOT_SET' OR secret_ref = ? OR id = ?)").bind(pathBot.id, pathBot.secret_ref ?? pathBot.id, pathBot.secret_ref ?? -1).all<BotRow>()
+      : await db.prepare("SELECT * FROM telegram_bots WHERE status <> 'NOT_SET' ORDER BY id").all<BotRow>();
     for (const b of others.results ?? []) if (safeEqual(got, await secretOf(b))) matches.push(b);
   } catch (e) {
     log('error', 'webhook_config', { bot: code, error: e instanceof ConfigError ? e.message : 'secret derivation failed' });
